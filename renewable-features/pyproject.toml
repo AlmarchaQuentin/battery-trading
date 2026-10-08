@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "de-lu-features"
+version = "0.1.0"
+description = "Point-in-time renewable generation and German calendar baselines for DE-LU price models"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "pandas>=2.0", "holidays>=0.80", "tzdata>=2024.1"]
+
+[project.optional-dependencies]
+entsoe = ["entsoe-py>=0.6"]
+solar = ["pvlib>=0.11"]
+maps = ["folium>=0.14", "branca>=0.6", "scipy>=1.10", "pyproj>=3.4", "shapely>=2.0", "pillow>=9", "pyshp>=2.3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
