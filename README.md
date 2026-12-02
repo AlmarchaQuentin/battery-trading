@@ -1,0 +1,115 @@
+# Battery Trading – German Day-Ahead Power
+
+**How much of a battery's day-ahead arbitrage value can a price forecast capture?**
+
+![Python](https://img.shields.io/badge/Python-LightGBM%20·%20SciPy-3776AB?logo=python&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Dashboard-Streamlit-FF4B4B?logo=streamlit&logoColor=white)
+![Market](https://img.shields.io/badge/Market-DE--LU%20day--ahead-2E7D32)
+
+![Battery arbitrage backtest dashboard](documentation/bess_dashboard.png)
+
+---
+
+## At a glance
+
+- **Asset:** a 10 MW / 20 MWh merchant battery trading the German (DE-LU) day-ahead auction in 15-minute products
+- **Set-up:** each day's schedule is locked at **11:00 CET on D-1** from a LightGBM price forecast, then settled on the actual clearing prices
+- **Benchmark:** the same dispatch rule run on actual prices (perfect foresight) gives the maximum achievable P&L
+- **Result:** over a 357-day walk-forward backtest, the forecast captures **92.4 %** of the perfect-foresight P&L, vs **84.3 %** for a naive forecast
+
+## Results
+
+*Default asset, optimised (LP) dispatch, 357 complete delivery days from 9 Oct 2025 to 6 Oct 2026.*
+
+| Forecast used to lock the schedule | Share of perfect-foresight P&L captured |
+|---|---|
+| **LightGBM** | **92.4 %** |
+| Naive: yesterday's prices | 84.3 % |
+| Naive: last week's prices | 82.7 % |
+
+- **P&L:** €700k for the locked schedule vs €758k with perfect foresight, about **€72k per MW per year**, at 1.42 cycles a day
+- **Forecast accuracy:** MAE of **15.1 €/MWh**, vs 30.1 for yesterday's prices. The daily peak is found within one hour on **73 %** of days, vs 56 %.
+
+| Forecast | MAE (€/MWh) | RMSE (€/MWh) | Daily peak within 1 h | Daily trough within 1 h |
+|---|---|---|---|---|
+| **LightGBM** | **15.1** | **27.2** | **73 %** | **72 %** |
+| Naive: yesterday | 30.1 | 48.6 | 56 % | 53 % |
+| Naive: last week | 37.8 | 58.8 | 54 % | 53 % |
+
+P&L is gross of battery degradation and German grid fees (see [Limits](#limits)).
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["ENTSO-E prices<br/>TSO load & RES forecasts<br/>gas · coal · carbon"] --> B["Training table<br/>15-min, 2 years"]
+    B --> C["LightGBM forecast<br/>walk-forward, weekly refit"]
+    C --> D["Battery engine<br/>forecast vs perfect foresight"]
+    D --> E["Streamlit<br/>dashboard"]
+```
+
+**1 · Price forecast.** LightGBM predicts the 15-minute DE-LU day-ahead price using only inputs known at 11:00 on D-1:
+
+- calendar: quarter-hour, weekday, month
+- TSO day-ahead forecasts: load, onshore wind, offshore wind, solar, residual load
+- recent prices: yesterday, same day last week, yesterday's mean, min and max
+- fuels and carbon: TTF gas, API2 coal, EUA
+
+The backtest is walk-forward. Every week is forecast by a model trained only on earlier data.
+
+**2 · Battery dispatch.** The engine ([`bess.py`](4_batterie_trading/bess.py)) plans each day twice with the same rule: once on the forecast (the locked schedule) and once on actual prices (perfect foresight). Both schedules are settled on actual prices, so their ratio isolates the cost of forecast error.
+
+| Parameter | Default |
+|---|---|
+| Power / energy | 10 MW / 20 MWh (2 h) |
+| Round-trip efficiency | 87 % |
+| State-of-charge window | 10–90 % (16 MWh usable) |
+| Cycles | ≤ 1.5 per day |
+| Dispatch rules | Optimised linear programme (SciPy HiGHS) or a simple one-cycle block rule |
+
+## Dashboard
+
+- **Change the asset:** power, duration, efficiency, state-of-charge window and degradation cost
+- **Choose the dispatch rule and the period**
+- **Five tabs:** performance, daily explorer, dispatch timing, forecast quality, data & method
+
+## Quick start
+
+**Run the dashboard** (it uses the backtest already saved in `3_model/`):
+
+```bash
+pip install -r 4_batterie_trading/requirements.txt
+cd 4_batterie_trading
+streamlit run app.py
+```
+
+On Windows you can also double-click `run_app.bat`.
+
+**Rebuild the data and the model:** install `entsoe-py`, `lightgbm` and `matplotlib`, get a free ENTSO-E API token, then run the notebooks in folder order (`1_` → `3_`).
+
+## Repository structure
+
+```
+battery-trading/
+├── 1_data_retreival/     # ENTSO-E prices and TSO forecasts, fuel prices, price-shape analysis
+├── 2_final_database/     # 15-minute training table
+├── 3_model/              # LightGBM walk-forward backtest and its predictions
+├── 4_batterie_trading/   # battery engine (bess.py) and Streamlit app
+└── documentation/        # reference papers
+```
+
+## Limits
+
+- **Day-ahead only:** intraday trading and balancing services (FCR, aFRR) are not modelled. They are the natural next layers.
+- **Costs:** degradation is set to 0 by default (adjustable in the dashboard) and grid fees are not included.
+- **No overnight inventory:** the battery starts and ends every day at the bottom of its state-of-charge window.
+- **Price-taker:** a 10 MW battery is assumed not to move the clearing price.
+
+## References
+
+- Weron, R. (2014). *Electricity price forecasting: A review of the state-of-the-art with a look into the future.* International Journal of Forecasting. [Link](https://www.sciencedirect.com/science/article/pii/S0169207014001083)
+- Trebbien, J. et al. (2022). *Understanding electricity prices beyond the merit order principle using explainable AI.* [arXiv:2212.04805](https://arxiv.org/abs/2212.04805)
+
+---
+
+**Quentin Almarcha** · [LinkedIn](https://www.linkedin.com/in/quentinalmarcha/)
