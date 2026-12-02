@@ -12,14 +12,14 @@
 
 ## At a glance
 
-- **Asset:** a 10 MW / 20 MWh merchant battery trading the German (DE-LU) day-ahead auction in 15-minute products
+- **Asset:** a configurable merchant battery (default 10 MW / 20 MWh) trading the German (DE-LU) day-ahead auction in 15-minute products. Size, duration, efficiency and cycling limits can all be changed in the dashboard.
 - **Set-up:** each day's schedule is locked at **11:00 CET on D-1** from a LightGBM price forecast, then settled on the actual clearing prices
 - **Benchmark:** the same dispatch rule run on actual prices (perfect foresight) gives the maximum achievable P&L
 - **Result:** over a 357-day walk-forward backtest, the forecast captures **92.4 %** of the perfect-foresight P&L, vs **84.3 %** for a naive forecast
 
 ## Results
 
-*Default asset, optimised (LP) dispatch, 357 complete delivery days from 9 Oct 2025 to 6 Oct 2026.*
+*Default asset (10 MW / 20 MWh), optimised (LP) dispatch, 357 complete delivery days from 9 Oct 2025 to 6 Oct 2026. Other configurations can be tested in the dashboard.*
 
 | Forecast used to lock the schedule | Share of perfect-foresight P&L captured |
 |---|---|
@@ -59,17 +59,21 @@ The backtest is walk-forward. Every week is forecast by a model trained only on 
 
 **2 · Battery dispatch.** The engine ([`bess.py`](4_batterie_trading/bess.py)) plans each day twice with the same rule: once on the forecast (the locked schedule) and once on actual prices (perfect foresight). Both schedules are settled on actual prices, so their ratio isolates the cost of forecast error.
 
-| Parameter | Default |
-|---|---|
-| Power / energy | 10 MW / 20 MWh (2 h) |
-| Round-trip efficiency | 87 % |
-| State-of-charge window | 10–90 % (16 MWh usable) |
-| Cycles | ≤ 1.5 per day |
-| Dispatch rules | Optimised linear programme (SciPy HiGHS) or a simple one-cycle block rule |
+Every parameter is adjustable in the dashboard:
+
+| Parameter | Default | Range in the dashboard |
+|---|---|---|
+| Power | 10 MW | 1–500 MW |
+| Duration | 2 h (20 MWh) | 0.5–4 h |
+| Round-trip efficiency | 87 % | 70–100 % |
+| State-of-charge window | 10–90 % | any window |
+| Cycles | ≤ 1.5 per day | 0.5–3 per day |
+| Degradation cost | 0 €/MWh | 0–100 €/MWh |
+| Dispatch rule | Optimised linear programme (SciPy HiGHS) | or a simple one-cycle block rule |
 
 ## Dashboard
 
-- **Change the asset:** power, duration, efficiency, state-of-charge window and degradation cost
+- **Size and configure the battery:** power, duration, efficiency, state-of-charge window, cycles and degradation cost. The whole backtest reruns with the new settings.
 - **Choose the dispatch rule and the period**
 - **Five tabs:** performance, daily explorer, dispatch timing, forecast quality, data & method
 
@@ -103,7 +107,7 @@ battery-trading/
 - **Day-ahead only:** intraday trading and balancing services (FCR, aFRR) are not modelled. They are the natural next layers.
 - **Costs:** degradation is set to 0 by default (adjustable in the dashboard) and grid fees are not included.
 - **No overnight inventory:** the battery starts and ends every day at the bottom of its state-of-charge window.
-- **Price-taker:** a 10 MW battery is assumed not to move the clearing price.
+- **Price-taker:** the battery is assumed not to move the clearing price. This holds at the default size but becomes less realistic for very large assets.
 
 ## References
 
