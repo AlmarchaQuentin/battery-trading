@@ -1,8 +1,8 @@
-"""BESS spread-capture dashboard.
+"""BESS spread-capture & merchant valuation dashboard.
 
 Run from this folder (so the theme in .streamlit/ is picked up):
     cd 4_battery_trading
-    streamlit run app.py
+    uv run python -m streamlit run app.py
 """
 import sys
 from pathlib import Path
@@ -16,7 +16,10 @@ from plotly.subplots import make_subplots
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bess as engine  # noqa: E402
 
-DATA_PATH = Path(__file__).resolve().parents[1] / "3_model" / "backtest_predictions.csv"
+MODEL_DIR = Path(__file__).resolve().parents[1] / "3_model"
+DATA_PATH = MODEL_DIR / "backtest_predictions.csv"
+COMP_PATH = MODEL_DIR / "model_comparison.csv"
+SHAP_PATH = MODEL_DIR / "shap_summary.csv"
 
 # ---------------------------------------------------------------- design tokens
 SURFACE = "#fcfcfb"
@@ -29,6 +32,7 @@ AXIS = "#c3c2b7"
 BORDER = "rgba(11,11,11,0.10)"
 FC = "#2a78d6"      # schedule locked on the forecast / forecast price
 PF = "#eb6834"      # perfect foresight / actual price
+TEAL = "#1f8a70"    # secondary accent (15-min uplift / positive SHAP)
 GOOD = "#006300"
 CRITICAL = "#d03b3b"
 FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
@@ -36,8 +40,15 @@ FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
 FC_NAME = "Locked schedule"
 PF_NAME = "Perfect foresight"
 
+MODEL_OPTIONS = [
+    ("Ensemble (LEAR + LightGBM)", "forecast_ensemble"),
+    ("LightGBM (enhanced)", "forecast_lgbm"),
+    ("LEAR (per-hour LASSO)", "forecast_lear"),
+    ("Naive: yesterday (D-1)", "price_yesterday"),
+]
+
 st.set_page_config(
-    page_title="BESS Spread Capture",
+    page_title="BESS Spread Capture · DE-LU",
     page_icon=":material/battery_charging_full:",
     layout="wide",
 )
@@ -57,10 +68,12 @@ st.markdown(f"""
   .spec-v {{ color: {INK}; font-size: 0.95rem; font-weight: 600; }}
   .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem; margin-bottom: 1.4rem; }}
   .kpi-grid.six {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
-  @media (max-width: 900px) {{ .kpi-grid.six {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+  .kpi-grid.four {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
+  @media (max-width: 900px) {{ .kpi-grid.six, .kpi-grid.four {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
   .kpi-value .unit {{ font-size: 0.95rem; font-weight: 500; color: {INK_2}; margin-left: 2px; }}
   .kpi {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 10px; padding: 0.95rem 1.1rem; }}
   .kpi.hero {{ border-top: 3px solid {FC}; }}
+  .kpi.accent {{ border-top: 3px solid {TEAL}; }}
   .kpi-label {{ color: {INK_2}; font-size: 0.8rem; font-weight: 500; }}
   .kpi-value {{ color: {INK}; font-size: 1.6rem; font-weight: 700; margin: 0.2rem 0 0.1rem; }}
   .kpi-sub {{ color: {MUTED}; font-size: 0.78rem; }}
@@ -68,7 +81,8 @@ st.markdown(f"""
   .kpi-sub .bad {{ color: {CRITICAL}; font-weight: 600; }}
   .swatch {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }}
   .section-note {{ color: {INK_2}; font-size: 0.88rem; margin: -0.4rem 0 0.6rem; }}
-  div[data-testid="stTabs"] button p {{ font-size: 0.95rem; font-weight: 600; }}
+  .callout {{ background: {SURFACE}; border-left: 3px solid {FC}; border-top: 1px solid {BORDER}; border-right: 1px solid {BORDER}; border-bottom: 1px solid {BORDER}; border-radius: 0 8px 8px 0; padding: 0.85rem 1.05rem; margin: 0.8rem 0 1.2rem; color: {INK_2}; font-size: 0.88rem; }}
+  div[data-testid="stTabs"] button p {{ font-size: 0.93rem; font-weight: 600; }}
   section[data-testid="stSidebar"] {{ background: {SURFACE}; border-right: 1px solid {BORDER}; }}
 </style>
 """, unsafe_allow_html=True)
@@ -115,8 +129,9 @@ def card(fig):
     st.plotly_chart(fig, width="stretch", config={"displaylogo": False, "displayModeBar": False})
 
 
-def kpi(label, value, sub="", hero=False):
-    return (f'<div class="kpi{" hero" if hero else ""}"><div class="kpi-label">{label}</div>'
+def kpi(label, value, sub="", hero=False, accent=False):
+    cls = " hero" if hero else (" accent" if accent else "")
+    return (f'<div class="kpi{cls}"><div class="kpi-label">{label}</div>'
             f'<div class="kpi-value">{value}</div><div class="kpi-sub">{sub}</div></div>')
 
 
@@ -129,16 +144,58 @@ def load():
     return engine.load_backtest(DATA_PATH)
 
 
+@st.cache_data(show_spinner=False)
+def load_optional_csv(path: Path):
+    return pd.read_csv(path) if path.exists() else None
+
+
 @st.cache_data(show_spinner="Running backtest…")
-def backtest(power, energy, rte, degradation, cycles, soc_min, soc_max, strategy, always_trade, exclude_incomplete):
+def backtest(power, energy, rte, degradation, cycles, soc_min, soc_max, strategy,
+             always_trade, exclude_incomplete, forecast_col, carry_soc, risk_aversion):
     asset = engine.BESS(power_mw=power, energy_mwh=energy, rte=rte, degradation_eur_mwh=degradation,
                         cycles_per_day=cycles, soc_min=soc_min, soc_max=soc_max)
-    return engine.run_backtest(load(), asset, strategy, always_trade, exclude_incomplete)
+    return engine.run_backtest(
+        load(), asset, strategy=strategy, always_trade=always_trade,
+        exclude_incomplete=exclude_incomplete, forecast_col=forecast_col,
+        carry_soc=carry_soc, risk_aversion=risk_aversion,
+    )
+
+
+@st.cache_data(show_spinner="Computing 15-min vs 60-min uplift…")
+def cached_uplift(power, energy, rte, degradation, cycles, soc_min, soc_max, strategy,
+                  forecast_col, carry_soc, risk_aversion, start_iso, end_iso):
+    df = load()
+    mask = (df["date"].dt.date >= pd.Timestamp(start_iso).date()) & (df["date"].dt.date <= pd.Timestamp(end_iso).date())
+    asset = engine.BESS(power_mw=power, energy_mwh=energy, rte=rte, degradation_eur_mwh=degradation,
+                        cycles_per_day=cycles, soc_min=soc_min, soc_max=soc_max)
+    return engine.compute_hourly_uplift(
+        df[mask], asset, strategy=strategy, forecast_col=forecast_col,
+        carry_soc=carry_soc, risk_aversion=risk_aversion,
+    )
+
+
+@st.cache_data(show_spinner="Evaluating 1h / 2h / 4h merchant sizing…")
+def cached_valuation(power, rte, degradation, cycles, soc_min, soc_max,
+                     capex_kw, capex_kwh, opex_kw, life_yr, wacc,
+                     forecast_col, carry_soc, risk_aversion, start_iso, end_iso):
+    df = load()
+    mask = (df["date"].dt.date >= pd.Timestamp(start_iso).date()) & (df["date"].dt.date <= pd.Timestamp(end_iso).date())
+    return engine.compute_merchant_valuation(
+        df[mask], power_mw=power, rte=rte, degradation_eur_mwh=degradation,
+        cycles_per_day=cycles, soc_min=soc_min, soc_max=soc_max,
+        capex_eur_kw=capex_kw, capex_eur_kwh=capex_kwh, opex_eur_kw_yr=opex_kw,
+        asset_life_yr=life_yr, discount_rate=wacc, forecast_col=forecast_col,
+        carry_soc=carry_soc, risk_aversion=risk_aversion,
+    )
 
 
 # ---------------------------------------------------------------- sidebar
 raw = load()
 first_day, last_day = raw["date"].min().date(), raw["date"].max().date()
+available_models = [(lbl, col) for lbl, col in MODEL_OPTIONS if col in raw.columns]
+if not available_models:
+    available_models = [("LightGBM", "forecast")]
+has_quantiles = ("forecast_q10" in raw.columns) and ("forecast_q90" in raw.columns)
 
 with st.sidebar:
     st.markdown("### Asset")
@@ -146,26 +203,44 @@ with st.sidebar:
     duration = st.select_slider("Duration (h)", options=[0.5, 1.0, 1.5, 2.0, 3.0, 4.0], value=2.0)
     rte = st.slider("Round-trip efficiency (%)", 70, 100, 87) / 100
     soc_lo, soc_hi = st.slider("State-of-charge window (%)", 0, 100, (10, 90), 5,
-                               help="The battery is kept inside this band; each day starts and ends at the lower bound.")
+                               help="The battery is kept inside this band (10–90% default).")
     soc_min, soc_max = soc_lo / 100, max(soc_hi, soc_lo + 5) / 100
-    degradation = st.number_input("Degradation cost (€/MWh discharged)", 0.0, 100.0, 0.0, 1.0,
-                                  help="Throughput cost charged on every MWh sold back to the grid.")
+    degradation = st.number_input("Degradation cost (€/MWh discharged)", 0.0, 100.0, 0.0, 5.0,
+                                  help="Throughput wear charged on every MWh delivered to the grid. Typical LFP range: €15–25/MWh.")
 
-    st.markdown("### Strategy")
+    st.markdown("### Forecast & Strategy")
+    model_labels = [lbl for lbl, _ in available_models]
+    selected_model_label = st.selectbox("Price forecast model", model_labels, index=0)
+    forecast_col = dict(available_models)[selected_model_label]
+
     strategy_label = st.radio(
         "Dispatch rule",
         ["Optimised schedule (MILP)", "Simple block rule"],
-        help="Optimised: mixed-integer linear programme (HiGHS) choosing any quarter-hours under the power, "
-             "SoC, cycle, and no-simultaneous-charge/discharge limits. "
-             "Simple block rule: one cycle, charge in the cheapest contiguous window and discharge in the "
-             "most expensive later window.",
+        help="Optimised: sparse mixed-integer linear programme (HiGHS) with binary exclusivity "
+             "(zero simultaneous charge/discharge on negative prices). "
+             "Simple block rule: one contiguous charge block and later discharge block.",
     )
     strategy = engine.BLOCK if strategy_label.startswith("Simple") else engine.OPTIMISED
     cycles = 1.0
+    carry_soc = False
+    risk_aversion = 0.0
+    always_trade = False
     if strategy == engine.OPTIMISED:
         cycles = st.select_slider("Max cycles per day", options=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0], value=1.5)
-    always_trade = False
-    if strategy == engine.BLOCK:
+        carry_soc = st.toggle(
+            "Carry SoC overnight",
+            value=False,
+            help="Allow stored energy to carry across midnight using a causal continuation shadow value "
+                 "(estimated solely from day D's D-1 forecast median), with final-day liquidation.",
+        )
+        if has_quantiles:
+            risk_aversion = st.slider(
+                "Uncertainty risk aversion (α)",
+                0.0, 1.0, 0.0, 0.1,
+                help="Uses walk-forward [q10, q90] quantile intervals to widen the internal bid-ask "
+                     "spread in uncertain slots: c_sig = fcst + α(q90 − fcst), d_sig = fcst − α(fcst − q10).",
+            )
+    else:
         always_trade = not st.toggle("Skip days where the forecast spread doesn't cover losses", value=True)
 
     st.markdown("### Period")
@@ -174,13 +249,16 @@ with st.sidebar:
 
 energy = power * duration
 usable = energy * (soc_max - soc_min)
-daily_all, slots_all = backtest(power, energy, rte, degradation, cycles, soc_min, soc_max, strategy,
-                                always_trade, exclude_incomplete)
+daily_all, slots_all = backtest(
+    power, energy, rte, degradation, cycles, soc_min, soc_max, strategy,
+    always_trade, exclude_incomplete, forecast_col, carry_soc, risk_aversion,
+)
 
 start, end = (period if isinstance(period, tuple) and len(period) == 2 else (first_day, last_day))
 mask = (daily_all["date"].dt.date >= start) & (daily_all["date"].dt.date <= end)
 daily = daily_all[mask].reset_index(drop=True)
 slots = slots_all[slots_all["date"].isin(daily["date"])]
+raw_period = raw[raw["date"].isin(daily["date"])]
 
 if daily.empty:
     st.warning("No delivery days in the selected period.")
@@ -194,20 +272,19 @@ capture = fc_total / pf_total if pf_total > 0 else np.nan
 st.markdown(f"""
 <div class="hdr-eyebrow">Merchant BESS valuation · German day-ahead power (DE-LU)</div>
 <div class="hdr-title">Battery arbitrage backtest</div>
-<div class="hdr-sub">A {power:g} MW / {energy:g} MWh battery, scheduled each day from the price forecast and locked at
-11:00 CET on D-1, ahead of the 12:00 CET auction. Its revenue is compared with the perfect-foresight bound
-on ENTSO-E clearing prices. {daily['date'].min():%d %b %Y} – {daily['date'].max():%d %b %Y} · {n_days} delivery days.</div>
+<div class="hdr-sub">A {power:g} MW / {energy:g} MWh battery scheduled daily at 11:00 CET on D−1 using
+<b>{selected_model_label}</b>, settled on 15-minute ENTSO-E clearing prices and benchmarked against
+perfect foresight. {daily['date'].min():%d %b %Y} – {daily['date'].max():%d %b %Y} · {n_days} delivery days.</div>
 """, unsafe_allow_html=True)
 
 specs = [
-    ("Power", f"{power:g} MW"),
+    ("Power", f"{power:g} MW AC"),
     ("Energy", f"{energy:g} MWh · {duration:g} h"),
-    ("Round-trip eff.", f"{rte:.0%}"),
+    ("Round-trip eff.", f"{rte:.0%} (√RTE/leg)"),
     ("SoC window", f"{soc_min:.0%} – {soc_max:.0%}"),
-    ("Usable energy", f"{usable:g} MWh"),
+    ("Degradation", f"€{degradation:g}/MWh"),
     ("Cycles / day", f"≤ {cycles:g}"),
-    ("Schedule locked", "11:00 CET, D-1"),
-    ("Prices", "ENTSO-E DE-LU day-ahead, 15 min"),
+    ("Overnight SoC", "Carried" if carry_soc else "Reset daily"),
     ("Dispatch", strategy_label),
 ]
 st.markdown('<div class="spec-strip">' + "".join(
@@ -217,31 +294,35 @@ st.markdown('<div class="spec-strip">' + "".join(
 # ---------------------------------------------------------------- KPIs
 traded = daily["fc_traded"]
 win_rate = (daily.loc[traded, "fc_pnl"] > 0).mean() if traded.any() else np.nan
-fc_spread = (daily["fc_avg_sell"] - daily["fc_avg_buy"])[traded].mean()
-pf_spread = (daily["pf_avg_sell"] - daily["pf_avg_buy"])[daily["pf_traded"]].mean()
+fc_spread = (daily["fc_avg_sell"] - daily["fc_avg_buy"]).dropna().mean()
+pf_spread = (daily["pf_avg_sell"] - daily["pf_avg_buy"]).dropna().mean()
 spread_capture = fc_spread / pf_spread if pf_spread else np.nan
 per_mw_year = fc_total / power / n_days * 365
 
 st.markdown('<div class="kpi-grid six">' + "".join([
-    kpi("Spread captured", pct(capture),
-        f"of perfect-foresight PnL", hero=True),
+    kpi("Spread captured", pct(capture), "of perfect-foresight PnL", hero=True),
     kpi(f"{swatch(FC)}Locked schedule PnL", eur(fc_total),
-        f"{eur(fc_total / n_days)} per day · {eur(per_mw_year)}/MW/yr"),
-    kpi(f"{swatch(PF)}Perfect foresight PnL", eur(pf_total), f"{eur(pf_total / n_days)} per day"),
+        f"{eur(fc_total / n_days)}/day · {eur(per_mw_year)}/MW/yr"),
+    kpi(f"{swatch(PF)}Perfect foresight PnL", eur(pf_total), f"{eur(pf_total / n_days)}/day"),
     kpi("Value lost to forecast error", eur(pf_total - fc_total),
-        f"{pct(1 - capture)} of the available PnL"),
-    kpi("Avg. price spread captured", f'€{fc_spread:,.1f}<span class="unit">/MWh</span>',
+        f"{pct(1 - capture)} of available PnL"),
+    kpi("Avg. realised price spread", f'€{fc_spread:,.1f}<span class="unit">/MWh</span>',
         f"vs €{pf_spread:,.1f}/MWh with hindsight · {pct(spread_capture, 0)}"),
     kpi("Cycles per day", f"{daily['fc_cycles'].mean():.2f}",
-        f"vs {daily['pf_cycles'].mean():.2f} with hindsight · "
-        f'<span class="{"good" if win_rate >= 0.9 else "bad"}">{pct(win_rate, 0)}</span> of traded days profitable'),
+        f"vs {daily['pf_cycles'].mean():.2f} hindsight · "
+        f'<span class="{"good" if win_rate >= 0.9 else "bad"}">{pct(win_rate, 0)}</span> days profitable'),
 ]) + "</div>", unsafe_allow_html=True)
 
-tab_overview, tab_day, tab_timing, tab_forecast, tab_data = st.tabs(
-    ["Performance", "Daily explorer", "Dispatch timing", "Forecast quality", "Data & method"]
-)
+tab_overview, tab_day, tab_commercial, tab_timing, tab_forecast, tab_data = st.tabs([
+    "Performance & risk",
+    "Daily explorer",
+    "15-min uplift & merchant sizing",
+    "Dispatch timing",
+    "Forecast quality & SHAP",
+    "Data & method",
+])
 
-# ---------------------------------------------------------------- performance
+# ---------------------------------------------------------------- tab 1: performance & risk
 with tab_overview:
     cum = daily[["date"]].assign(fc=daily["fc_pnl"].cumsum(), pf=daily["pf_pnl"].cumsum())
     fig = go.Figure()
@@ -253,12 +334,11 @@ with tab_overview:
     for col, shift in [("pf", 9), ("fc", -9)]:
         fig.add_annotation(x=cum["date"].iloc[-1], y=cum[col].iloc[-1], text=f"<b>{eur(cum[col].iloc[-1])}</b>",
                            showarrow=False, xanchor="left", xshift=6, yshift=shift, font=dict(color=INK, size=12))
-    fig.update_layout(title_text="Cumulative PnL",
-                      hovermode="x unified")
+    fig.update_layout(title_text="Cumulative PnL", hovermode="x unified")
     fig.update_yaxes(title="€", tickformat=",.0f")
     st.markdown('<p class="section-note">The shaded gap is the value lost to forecast error.</p>',
                 unsafe_allow_html=True)
-    card(style(fig, 400).update_layout(margin_r=90))
+    card(style(fig, 390).update_layout(margin_r=90))
 
     monthly = (daily.assign(month=daily["date"].dt.to_period("M").dt.to_timestamp())
                .groupby("month").agg(fc=("fc_pnl", "sum"), pf=("pf_pnl", "sum"), days=("date", "size")))
@@ -271,11 +351,10 @@ with tab_overview:
                     hovertemplate="%{x|%b %Y}<br>%{y:,.0f} €<extra>" + FC_NAME + "</extra>")
         fig.add_bar(x=monthly.index, y=monthly["pf"], name=PF_NAME, marker_color=PF,
                     hovertemplate="%{x|%b %Y}<br>%{y:,.0f} €<extra>" + PF_NAME + "</extra>")
-        fig.update_layout(title_text="Monthly PnL",
-                          barmode="group")
+        fig.update_layout(title_text="Monthly PnL", barmode="group")
         fig.update_xaxes(tickformat="%b<br>%Y", dtick="M1")
         fig.update_yaxes(title="€", tickformat=",.0f")
-        card(style(fig, 360))
+        card(style(fig, 350))
     with c2:
         fig = go.Figure()
         fig.add_bar(x=monthly.index, y=monthly["capture"] * 100, marker_color=FC,
@@ -287,50 +366,67 @@ with tab_overview:
         fig.update_xaxes(tickformat="%b", dtick="M1", tickfont=dict(size=10))
         lo = max(0, np.nanmin(monthly["capture"]) * 100 - 15)
         fig.update_yaxes(title="% of perfect foresight", range=[lo, 105], ticksuffix="%")
-        card(style(fig, 360, legend=False))
+        card(style(fig, 350, legend=False))
 
-    c1, c2 = st.columns(2)
+    # --- Risk & Regime Analytics ---
+    st.markdown("#### Desk risk & market regime breakdown")
+    risk = engine.compute_risk_metrics(daily)
+    st.markdown('<div class="kpi-grid four">' + "".join([
+        kpi("Daily PnL volatility", eur(risk["std_daily_pnl"]),
+            f"mean {eur(risk['mean_daily_pnl'])}/day"),
+        kpi("5% Daily VaR", eur(risk["var_5pct"]),
+            "5th percentile daily PnL"),
+        kpi("5% Daily CVaR (ES)", eur(risk["cvar_5pct"]),
+            f"worst day: {eur(risk['worst_day'])}"),
+        kpi("Max cumulative drawdown", eur(risk["max_drawdown"]),
+            f"{pct(risk['pct_negative_days'])} negative-PnL days"),
+    ]) + "</div>", unsafe_allow_html=True)
+
+    c1, c2 = st.columns([1.2, 1.0])
     with c1:
-        cap = daily["capture"].dropna().clip(-0.5, 1.0) * 100
-        fig = go.Figure(go.Histogram(x=cap, xbins=dict(start=-50, end=100.01, size=5), marker_color=FC,
-                                     marker_line=dict(color=SURFACE, width=2),
-                                     hovertemplate="%{x}%: %{y} days<extra></extra>"))
-        fig.add_vline(x=daily["capture"].median() * 100, line=dict(color=INK_2, width=1, dash="dot"),
-                      annotation_text=f"median {daily['capture'].median():.0%}",
-                      annotation_font=dict(color=INK_2, size=11), annotation_position="top left")
-        fig.update_layout(title_text="Daily capture distribution")
-        fig.update_xaxes(title="Daily spread captured (%) · clipped to [−50, 100]", ticksuffix="%")
-        fig.update_yaxes(title="Days")
-        card(style(fig, 360, legend=False))
+        reg = risk["regimes"]
+        st.dataframe(
+            reg, hide_index=True, width="stretch",
+            column_config={
+                "regime": st.column_config.TextColumn("Market regime"),
+                "days": st.column_config.NumberColumn("Days", format="%d"),
+                "avg_fc_pnl": st.column_config.NumberColumn("Avg. locked PnL (€/day)", format="%.0f"),
+                "avg_pf_pnl": st.column_config.NumberColumn("Avg. hindsight PnL (€/day)", format="%.0f"),
+                "capture": st.column_config.ProgressColumn("Capture", format="percent", min_value=0, max_value=1),
+                "avg_cycles": st.column_config.NumberColumn("Cycles/day", format="%.2f"),
+            },
+        )
     with c2:
         lim = [min(0, daily["fc_pnl"].min()), daily["pf_pnl"].max() * 1.05]
         fig = go.Figure()
         fig.add_scatter(x=lim, y=lim, mode="lines", line=dict(color=AXIS, width=1, dash="dash"),
                         hoverinfo="skip", showlegend=False)
-        fig.add_annotation(x=lim[1], y=lim[1], text="100% captured", showarrow=False, xanchor="right",
-                           yanchor="bottom", font=dict(color=MUTED, size=11))
         fig.add_scatter(x=daily["pf_pnl"], y=daily["fc_pnl"], mode="markers",
-                        marker=dict(color=FC, size=8, opacity=0.75, line=dict(color=SURFACE, width=1)),
+                        marker=dict(color=FC, size=7, opacity=0.72, line=dict(color=SURFACE, width=1)),
                         customdata=np.stack([daily["date"].dt.strftime("%a %d %b %Y"), daily["capture"] * 100], -1),
-                        hovertemplate="%{customdata[0]}<br>Perfect: %{x:,.0f} €<br>Forecast: %{y:,.0f} €"
+                        hovertemplate="%{customdata[0]}<br>Perfect: %{x:,.0f} €<br>Locked: %{y:,.0f} €"
                                       "<br>Captured: %{customdata[1]:.0f}%<extra></extra>", showlegend=False)
-        fig.update_layout(title_text="Daily PnL: forecast vs perfect foresight")
+        fig.update_layout(title_text="Daily PnL: locked schedule vs perfect foresight")
         fig.update_xaxes(title="Perfect-foresight PnL (€/day)", range=lim, showgrid=True, gridcolor=GRID)
         fig.update_yaxes(title="Locked-schedule PnL (€/day)", range=lim)
-        card(style(fig, 360, legend=False))
+        card(style(fig, 320, legend=False))
 
-# ---------------------------------------------------------------- daily explorer
+# ---------------------------------------------------------------- tab 2: daily explorer
 with tab_day:
     pick_cols = st.columns([3, 2])
     with pick_cols[0]:
         jump = st.segmented_control(
-            "Jump to", ["Latest", "Best capture", "Worst capture", "Largest spread"], default="Latest",
+            "Jump to",
+            ["Latest", "Best capture", "Worst capture", "Largest spread", "Most negative price"],
+            default="Latest",
         )
     ranked = daily.dropna(subset=["capture"])
+    min_price_day = slots.loc[slots["da_price"].idxmin(), "date"] if not slots.empty else daily["date"].iloc[-1]
     default_day = {
         "Best capture": ranked.loc[ranked["capture"].idxmax(), "date"] if not ranked.empty else daily["date"].iloc[-1],
         "Worst capture": ranked.loc[ranked["capture"].idxmin(), "date"] if not ranked.empty else daily["date"].iloc[-1],
         "Largest spread": daily.loc[daily["pf_pnl"].idxmax(), "date"],
+        "Most negative price": min_price_day,
     }.get(jump or "Latest", daily["date"].iloc[-1])
     with pick_cols[1]:
         day = st.date_input("Delivery day", default_day.date(), daily["date"].min().date(),
@@ -342,6 +438,7 @@ with tab_day:
 
     d = daily.loc[daily["date"] == day].iloc[0]
     s = slots[slots["date"] == day]
+    r_day = raw_period[raw_period["date"] == day]
 
     st.markdown('<div class="kpi-grid">' + "".join([
         kpi("Spread captured", pct(d["capture"]), d["date"].strftime("%A %d %B %Y"), hero=True),
@@ -355,9 +452,17 @@ with tab_day:
             "charge / discharge energy"),
     ]) + "</div>", unsafe_allow_html=True)
 
+    if {"solar_forecast_mw", "wind_total_mw", "residual_load_mw"}.issubset(r_day.columns) and not r_day.empty:
+        st.markdown(
+            f'<p class="section-note">TSO day-ahead fundamentals for {day:%d %b %Y}: '
+            f'Peak solar <b>{r_day["solar_forecast_mw"].max() / 1e3:.1f} GW</b> · '
+            f'Avg wind <b>{r_day["wind_total_mw"].mean() / 1e3:.1f} GW</b> · '
+            f'Residual load <b>{r_day["residual_load_mw"].min() / 1e3:.1f} – {r_day["residual_load_mw"].max() / 1e3:.1f} GW</b>.</p>',
+            unsafe_allow_html=True,
+        )
+
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.07, row_heights=[0.64, 0.36])
 
-    # shade the locked schedule's charge / discharge quarter-hours
     def shade(power_col, sign, label):
         on = (s[power_col] * sign > 0).to_numpy()
         times = s["ts"].to_numpy()
@@ -376,6 +481,14 @@ with tab_day:
             else:
                 k += 1
 
+    # Optional 80% quantile prediction band [q10, q90]
+    if has_quantiles and not r_day.empty and forecast_col != "price_yesterday":
+        fig.add_scatter(x=r_day["ts"], y=r_day["forecast_q90"], line=dict(width=0),
+                        showlegend=False, hoverinfo="skip", row=1, col=1)
+        fig.add_scatter(x=r_day["ts"], y=r_day["forecast_q10"], name="80% interval (q10–q90)",
+                        fill="tonexty", fillcolor="rgba(42,120,214,0.12)", line=dict(width=0),
+                        hovertemplate="q10: %{y:.1f} €/MWh<extra></extra>", row=1, col=1)
+
     fig.add_scatter(x=s["ts"], y=s["da_price"], name="Actual price", line=dict(color=PF, width=2, shape="hv"),
                     hovertemplate="%{y:.2f} €/MWh<extra>Actual</extra>", row=1, col=1)
     fig.add_scatter(x=s["ts"], y=s["forecast"], name="Forecast price", line=dict(color=FC, width=2, dash="dot"),
@@ -390,17 +503,126 @@ with tab_day:
     shade("fc_power", 1, "Discharge")
     style(fig, 560)
     fig.update_layout(hovermode="x unified", margin=dict(t=92),
-                      title_text=f"Price and state of charge · {day:%A %d %B %Y}")
+                      title_text=f"Price, forecast band, and state of charge · {day:%A %d %B %Y}")
     fig.update_yaxes(title="Price (€/MWh)", row=1, col=1)
     for level in (soc_min, soc_max):
         fig.add_hline(y=level * 100, line=dict(color=MUTED, width=1, dash="dot"), row=2, col=1)
     fig.update_yaxes(title="State of charge", range=[0, 100], dtick=25, ticksuffix="%", row=2, col=1)
     fig.update_xaxes(tickformat="%H:%M", dtick=2 * 3600 * 1000, row=2, col=1)
-    st.markdown('<p class="section-note">Grey bands mark the quarter-hours the locked schedule charged '
-                '(light) and discharged (dark).</p>', unsafe_allow_html=True)
+    st.markdown('<p class="section-note">Grey bands mark locked charge (light) and discharge (dark) quarter-hours; '
+                'blue ribbon shows the walk-forward 80% prediction interval.</p>', unsafe_allow_html=True)
     card(fig)
 
-# ---------------------------------------------------------------- timing
+# ---------------------------------------------------------------- tab 3: 15-min uplift & merchant sizing
+with tab_commercial:
+    st.markdown("#### 1 · Value of Germany's Oct 2025 15-minute SDAC transition")
+    st.markdown(
+        '<p class="section-note">Compares native 15-minute optimisation against the exact same days averaged to '
+        'hourly (60-min) prices—measuring how much extra arbitrage the 15-min MTU unlocked, and how much of that '
+        'sub-hourly bonus is captured vs. lost to ramp-hour forecast noise.</p>',
+        unsafe_allow_html=True,
+    )
+    uplift = cached_uplift(
+        power, energy, rte, degradation, cycles, soc_min, soc_max, strategy,
+        forecast_col, carry_soc, risk_aversion, str(start), str(end),
+    )
+
+    st.markdown('<div class="kpi-grid four">' + "".join([
+        kpi("Perfect-foresight 15-min uplift", f"+{pct(uplift['pf_uplift_pct'])}",
+            f"{eur(uplift['pf_15m'])} vs {eur(uplift['pf_60m'])} hourly", accent=True),
+        kpi("Locked-forecast 15-min uplift", f"+{pct(uplift['fc_uplift_pct'])}",
+            f"{eur(uplift['fc_15m'])} vs {eur(uplift['fc_60m'])} hourly", hero=True),
+        kpi("Sub-hourly bonus captured", pct(uplift["bonus_captured_pct"]),
+            f"{eur(uplift['fc_15m'] - uplift['fc_60m'])} of {eur(uplift['pf_15m'] - uplift['pf_60m'])} extra value"),
+        kpi("Extra revenue per MW/yr", eur((uplift["fc_15m"] - uplift["fc_60m"]) / power / n_days * 365),
+            "annualised 15-min forecast uplift"),
+    ]) + "</div>", unsafe_allow_html=True)
+
+    d15_m = uplift["daily_15m"].assign(m=uplift["daily_15m"]["date"].dt.to_period("M").dt.to_timestamp()).groupby("m").agg(
+        fc15=("fc_pnl", "sum"), pf15=("pf_pnl", "sum"))
+    d60_m = uplift["daily_60m"].assign(m=uplift["daily_60m"]["date"].dt.to_period("M").dt.to_timestamp()).groupby("m").agg(
+        fc60=("fc_pnl", "sum"), pf60=("pf_pnl", "sum"))
+    um = d15_m.join(d60_m)
+    um["pf_bonus"] = um["pf15"] - um["pf60"]
+    um["fc_bonus"] = um["fc15"] - um["fc60"]
+
+    fig = go.Figure()
+    fig.add_bar(x=um.index, y=um["pf_bonus"], name="Available 15-min bonus (hindsight)", marker_color=PF,
+                hovertemplate="%{x|%b %Y}<br>+%{y:,.0f} €<extra>Hindsight bonus</extra>")
+    fig.add_bar(x=um.index, y=um["fc_bonus"], name="Captured 15-min bonus (locked forecast)", marker_color=TEAL,
+                hovertemplate="%{x|%b %Y}<br>+%{y:,.0f} €<extra>Captured bonus</extra>")
+    fig.update_layout(title_text="Monthly 15-minute vs. hourly-averaged arbitrage bonus (€)", barmode="group")
+    fig.update_xaxes(tickformat="%b<br>%Y", dtick="M1")
+    fig.update_yaxes(title="Extra PnL (€)", tickformat=",.0f")
+    card(style(fig, 340))
+
+    st.markdown("---")
+    st.markdown("#### 2 · Merchant BESS sizing & tolling comparison (1h vs 2h vs 4h)")
+    st.markdown(
+        '<p class="section-note">Evaluates the classic merchant BESS investment trade-off: longer duration increases '
+        'revenue per kW-year and forecast capture, but lowers revenue per kWh-year of battery capex.</p>',
+        unsafe_allow_html=True,
+    )
+    in_cols = st.columns(5)
+    with in_cols[0]:
+        capex_kw = st.number_input("Power Capex (€/kW)", 50.0, 400.0, 120.0, 10.0)
+    with in_cols[1]:
+        capex_kwh = st.number_input("Energy Capex (€/kWh)", 80.0, 500.0, 200.0, 10.0)
+    with in_cols[2]:
+        opex_kw = st.number_input("Fixed Opex (€/kW/yr)", 0.0, 40.0, 8.0, 1.0)
+    with in_cols[3]:
+        wacc = st.number_input("Discount rate / WACC (%)", 2.0, 15.0, 8.0, 0.5) / 100.0
+    with in_cols[4]:
+        tolling_floor = st.number_input("German tolling floor (€/kW/yr)", 30.0, 180.0, 90.0, 5.0)
+
+    val_df = cached_valuation(
+        power, rte, degradation, cycles, soc_min, soc_max,
+        capex_kw, capex_kwh, opex_kw, 12, wacc,
+        forecast_col, carry_soc, risk_aversion, str(start), str(end),
+    )
+
+    c1, c2 = st.columns([1.15, 1.0])
+    with c1:
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        labels = [f"{h:g} h ({h * power:g} MWh)" for h in val_df["duration_h"]]
+        fig.add_bar(x=labels, y=val_df["rev_eur_kw_yr"], name="Revenue (€/kW-yr)", marker_color=FC,
+                    offsetgroup=0, hovertemplate="%{x}<br>€%{y:.1f}/kW-yr<extra></extra>")
+        fig.add_bar(x=labels, y=val_df["rev_eur_kwh_yr"], name="Revenue (€/kWh-yr)", marker_color=TEAL,
+                    offsetgroup=1, secondary_y=True, hovertemplate="%{x}<br>€%{y:.1f}/kWh-yr<extra></extra>")
+        fig.add_hline(y=tolling_floor, line=dict(color=PF, width=1.5, dash="dash"),
+                      annotation_text=f"Tolling floor €{tolling_floor:.0f}/kW-yr",
+                      annotation_font=dict(color=PF, size=11), annotation_position="top left")
+        fig.update_layout(title_text="Duration trade-off: €/kW-yr vs €/kWh-yr (DA-only)", barmode="group")
+        fig.update_yaxes(title_text="€/kW-yr", secondary_y=False)
+        fig.update_yaxes(title_text="€/kWh-yr", secondary_y=True, showgrid=False)
+        card(style(fig, 350))
+    with c2:
+        disp = val_df.copy()
+        disp["duration_h"] = disp["duration_h"].map(lambda h: f"{h:g} h")
+        st.dataframe(
+            disp[["duration_h", "rev_eur_kw_yr", "rev_eur_kwh_yr", "capture", "cycles_day", "payback_yr", "npv_eur"]],
+            hide_index=True, width="stretch",
+            column_config={
+                "duration_h": st.column_config.TextColumn("Duration"),
+                "rev_eur_kw_yr": st.column_config.NumberColumn("€/kW-yr", format="%.1f"),
+                "rev_eur_kwh_yr": st.column_config.NumberColumn("€/kWh-yr", format="%.1f"),
+                "capture": st.column_config.ProgressColumn("Capture", format="percent", min_value=0, max_value=1),
+                "cycles_day": st.column_config.NumberColumn("Cycles/d", format="%.2f"),
+                "payback_yr": st.column_config.NumberColumn("Payback (yr)", format="%.1f"),
+                "npv_eur": st.column_config.NumberColumn("12y NPV (€)", format="%.0f"),
+            },
+        )
+        st.markdown(
+            f'<div class="callout"><b>Commercial note (Germany):</b> Standalone DA arbitrage is only Layer 1 of '
+            f'a German merchant BESS stack (~30–50% of full-stack revenue alongside Intraday continuous trading and '
+            f'FCR/aFRR ancillary services). Under <b>§ 118 Abs. 6 EnWG</b>, new German BESS assets commissioned '
+            f'before Aug 2029 benefit from a 20-year grid-fee (<i>Netzentgelte</i>) exemption; if grid fees apply, '
+            f'net merchant EBITDA takes an additional volumetric haircut. Set degradation to <b>€15–25/MWh</b> in '
+            f'the sidebar to inspect realistic net LFP economics.</div>',
+            unsafe_allow_html=True,
+        )
+
+# ---------------------------------------------------------------- tab 4: dispatch timing
 with tab_timing:
     st.markdown('<p class="section-note">Energy-weighted hour of charging and discharging each day. '
                 'Close distributions mean the forecast places trades at the right time of day.</p>',
@@ -445,23 +667,70 @@ with tab_timing:
                     hovertemplate="%{x|%b %Y}<br>%{y:.0f}%<extra>Charge</extra>")
         fig.add_bar(x=seasonal.index, y=seasonal["do"] * 100, name="Discharge", marker_color="#1c5cab",
                     hovertemplate="%{x|%b %Y}<br>%{y:.0f}%<extra>Discharge</extra>")
-        fig.update_layout(title_text="Quarter-hours matching hindsight",
-                          barmode="group")
+        fig.update_layout(title_text="Quarter-hours matching hindsight", barmode="group")
         fig.update_xaxes(tickformat="%b", dtick="M1", tickfont=dict(size=10))
         fig.update_yaxes(title="% of energy in the same slots", range=[0, 100], ticksuffix="%")
         card(style(fig, 340))
 
-# ---------------------------------------------------------------- forecast quality
+# ---------------------------------------------------------------- tab 5: forecast quality & SHAP
 with tab_forecast:
     err = slots["forecast"] - slots["da_price"]
     mae, rmse, bias = err.abs().mean(), np.sqrt((err ** 2).mean()), err.mean()
     corr = daily[["forecast_range", "actual_range"]].corr().iloc[0, 1]
+    cov80 = np.nan
+    if has_quantiles and not raw_period.empty:
+        cov80 = ((raw_period["da_price"] >= raw_period["forecast_q10"]) &
+                 (raw_period["da_price"] <= raw_period["forecast_q90"])).mean()
+
     st.markdown('<div class="kpi-grid">' + "".join([
-        kpi("MAE", f"€{mae:.2f}<span class=\"unit\">/MWh</span>", "mean absolute error, all quarter-hours"),
+        kpi("MAE", f"€{mae:.2f}<span class=\"unit\">/MWh</span>", selected_model_label),
         kpi("RMSE", f"€{rmse:.2f}<span class=\"unit\">/MWh</span>", "penalises large misses"),
         kpi("Bias", f"{'+' if bias >= 0 else '−'}€{abs(bias):.2f}<span class=\"unit\">/MWh</span>", "forecast − actual"),
         kpi("Daily range correlation", f"{corr:.2f}", "forecast vs actual max − min"),
+        kpi("80% interval coverage", pct(cov80), "actual inside [q10, q90]"),
     ]) + "</div>", unsafe_allow_html=True)
+
+    comp_df = load_optional_csv(COMP_PATH)
+    if comp_df is not None:
+        st.markdown("#### Walk-forward model benchmark (full 1-year out-of-sample)")
+        st.dataframe(
+            comp_df[["model", "mae", "rmse", "mae_cheapest_10pct", "mae_expensive_10pct", "peak_within_1h", "trough_within_1h"]],
+            hide_index=True, width="stretch",
+            column_config={
+                "model": st.column_config.TextColumn("Model"),
+                "mae": st.column_config.NumberColumn("MAE (€/MWh)", format="%.2f"),
+                "rmse": st.column_config.NumberColumn("RMSE (€/MWh)", format="%.2f"),
+                "mae_cheapest_10pct": st.column_config.NumberColumn("MAE cheapest 10%", format="%.1f"),
+                "mae_expensive_10pct": st.column_config.NumberColumn("MAE peak 10%", format="%.1f"),
+                "peak_within_1h": st.column_config.ProgressColumn("Peak ≤ 1 h", format="percent", min_value=0, max_value=1),
+                "trough_within_1h": st.column_config.ProgressColumn("Trough ≤ 1 h", format="percent", min_value=0, max_value=1),
+            },
+        )
+
+    shap_df = load_optional_csv(SHAP_PATH)
+    if shap_df is not None:
+        st.markdown("#### Explainable AI: Exact TreeSHAP price drivers (Trebbien et al. 2022)")
+        top12 = shap_df.head(12).iloc[::-1]
+        c1, c2 = st.columns(2)
+        with c1:
+            fig = go.Figure(go.Bar(
+                y=top12["label"], x=top12["mean_abs_shap"], orientation="h", marker_color=FC,
+                hovertemplate="%{y}<br>Mean |SHAP|: €%{x:.2f}/MWh<extra></extra>",
+            ))
+            fig.update_layout(title_text="Top 12 global price drivers (mean |SHAP|)")
+            fig.update_xaxes(title="Mean |SHAP| impact (€/MWh)")
+            card(style(fig, 400, legend=False))
+        with c2:
+            fig = go.Figure()
+            fig.add_bar(y=top12["label"], x=top12["mean_shap_neg_prices"], orientation="h",
+                        name="Negative-price slots (< €0)", marker_color=TEAL,
+                        hovertemplate="%{y}<br>Neg. prices: %{x:+.1f} €/MWh<extra></extra>")
+            fig.add_bar(y=top12["label"], x=top12["mean_shap_peak_prices"], orientation="h",
+                        name="Top-10% peak slots", marker_color=PF,
+                        hovertemplate="%{y}<br>Peak slots: %{x:+.1f} €/MWh<extra></extra>")
+            fig.update_layout(title_text="Signed SHAP impact by market regime (€/MWh)", barmode="group")
+            fig.update_xaxes(title="Mean signed SHAP (€/MWh)")
+            card(style(fig, 400))
 
     c1, c2 = st.columns(2)
     with c1:
@@ -471,29 +740,29 @@ with tab_forecast:
         fig.update_layout(title_text="Forecast error by hour of day")
         fig.update_xaxes(title="Hour of day (Berlin)", dtick=2)
         fig.update_yaxes(title="MAE (€/MWh)")
-        card(style(fig, 360, legend=False))
+        card(style(fig, 340, legend=False))
     with c2:
         m = max(daily["forecast_range"].max(), daily["actual_range"].max()) * 1.05
         fig = go.Figure()
         fig.add_scatter(x=[0, m], y=[0, m], mode="lines", line=dict(color=AXIS, width=1, dash="dash"),
                         hoverinfo="skip", showlegend=False)
         fig.add_scatter(x=daily["actual_range"], y=daily["forecast_range"], mode="markers",
-                        marker=dict(color=FC, size=8, opacity=0.75, line=dict(color=SURFACE, width=1)),
+                        marker=dict(color=FC, size=7, opacity=0.75, line=dict(color=SURFACE, width=1)),
                         customdata=daily["date"].dt.strftime("%a %d %b %Y"),
                         hovertemplate="%{customdata}<br>Actual %{x:.0f} €/MWh<br>Forecast %{y:.0f} €/MWh<extra></extra>")
         fig.update_layout(title_text="Daily price range: forecast vs actual")
         fig.update_xaxes(title="Actual max − min (€/MWh)", range=[0, m], showgrid=True, gridcolor=GRID)
         fig.update_yaxes(title="Forecast max − min (€/MWh)", range=[0, m])
-        card(style(fig, 360, legend=False))
+        card(style(fig, 340, legend=False))
 
     fig = go.Figure()
     fig.add_scatter(x=daily["date"], y=daily["value_lost"], mode="lines", line=dict(color=FC, width=2),
                     hovertemplate="%{x|%a %d %b %Y}<br>%{y:,.0f} € lost<extra></extra>")
     fig.update_layout(title_text="Daily value lost to forecast error")
     fig.update_yaxes(title="€ / day", tickformat=",.0f")
-    card(style(fig, 300, legend=False))
+    card(style(fig, 280, legend=False))
 
-# ---------------------------------------------------------------- data & method
+# ---------------------------------------------------------------- tab 6: data & method
 with tab_data:
     table = daily[["date", "fc_pnl", "pf_pnl", "capture", "fc_avg_buy", "fc_avg_sell",
                    "pf_avg_buy", "pf_avg_sell", "fc_charge_hour", "fc_discharge_hour", "expected_pnl"]]
@@ -518,25 +787,24 @@ with tab_data:
 
     st.markdown(f"""
 #### Methodology
-- **Data** – `3_model/backtest_predictions.csv`: ENTSO-E DE-LU day-ahead clearing prices and the
-  LightGBM model's out-of-sample forecast (weekly re-fit) at 15-minute resolution.
-- **Locked schedule** – the delivery-day schedule is optimised on the *forecast* only, as it would be
-  when locked at 11:00 CET on D-1 before the 12:00 CET auction, then settled at the *actual* clearing prices.
-- **Perfect foresight** – the same optimisation run on the actual prices: the upper bound on what the
-  asset could have earned.
+- **Forecasting stack** (`3_model/forecast_pipeline.py`) – strictly walk-forward (weekly expanding refit)
+  comparing **LEAR** (per-hour LASSO benchmark, Lago & Weron 2021), **LightGBM** (L1 + q10/q90 quantiles),
+  and a causal **walk-forward Ensemble** with exact **TreeSHAP** attributions (Trebbien et al. 2022).
+- **Features known by 11:00 CET on D−1** – calendar, German public holidays & bridge days, delivery-day
+  TSO load/wind/solar/residual-load levels, within-day residual-load rank & 1h ramps, multi-day lagged DA
+  prices (D−1, D−2, D−3, D−7), and thermal merit-order SRMC proxies (CCGT & coal marginal costs from `D−2`
+  lagged TTF gas, API2 coal, and EUA carbon closes).
 - **Optimised (MILP)** – a sparse mixed-integer linear programme (SciPy HiGHS) chooses grid-side AC
-  charge/discharge power per quarter-hour, subject to {power:g} MW AC rating, a {soc_min:.0%}–{soc_max:.0%}
-  state-of-charge window ({usable:g} MWh usable of {energy:g} MWh), at most {cycles:g} full cycles of usable
-  energy per day, binary mutual exclusivity (no simultaneous charge and discharge during negative prices),
-  and starting/ending each day at {soc_min:.0%}.
-- **Simple block rule** – one cycle: charge in the cheapest contiguous window that fills the usable
-  energy, discharge in the most expensive later window.
-- **Efficiency** – {rte:.0%} round-trip, split symmetrically (√RTE = {np.sqrt(rte):.1%})
-  across charge and discharge legs on grid-side AC flows.
-- **Spread captured** = locked-schedule PnL ÷ perfect-foresight PnL over the period.
-- **Data alignment** – daily EOD fuel and carbon closes are lagged by 2 calendar days (D−2) so all
-  features are known before the 11:00 CET D−1 lock. Note that ENTSO-E A01 day-ahead RES/load series
-  reflect the final TSO day-ahead revision.
-- **Not modelled** – bid/fill risk, grid fees, ancillary services, intraday re-optimisation,
-  state-of-charge carried across days, and capacity fade.
+  charge/discharge power per quarter-hour under {power:g} MW AC rating, {soc_min:.0%}–{soc_max:.0%} SoC
+  ({usable:g} MWh usable of {energy:g} MWh), ≤ {cycles:g} cycles/day, and binary mutual exclusivity
+  (no simultaneous charge & discharge during negative prices).
+- **Overnight SoC carry** – when enabled, end-of-day stored energy is valued using a causal continuation
+  shadow price (estimated solely from day D's D−1 forecast median) and carried across midnight, with
+  perfect foresight evaluated on a rolling 48h horizon and final-day liquidation.
+- **Uncertainty-aware dispatch** – when α > 0, walk-forward `[q10, q90]` intervals widen the internal
+  bid-ask spread in high-uncertainty quarter-hours so the MILP scales back marginal cycling.
+- **Efficiency** – {rte:.0%} round-trip, split symmetrically (√RTE = {np.sqrt(rte):.1%}) across charge
+  and discharge legs on grid-side AC flows.
+- **Limits** – day-ahead only (intraday re-optimisation and FCR/aFRR ancillary stacking are the next layers);
+  ENTSO-E `A01` day-ahead series reflect the final TSO day-ahead revision; price-taker assumption.
 """)
