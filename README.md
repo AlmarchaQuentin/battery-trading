@@ -82,24 +82,28 @@ Every parameter is adjustable in the dashboard:
 
 ## Quick start
 
-**Run the dashboard** (it uses the backtest already saved in `3_model/`):
+This project uses [`uv`](https://docs.astral.sh/uv/) for fast, reproducible dependency management (`pyproject.toml` + `uv.lock`).
+
+**Run the dashboard** (uses the backtest already saved in `3_model/`):
 
 ```bash
-pip install -r 4_battery_trading/requirements.txt
+uv sync
 cd 4_battery_trading
-streamlit run app.py
+uv run python -m streamlit run app.py
 ```
+
+*(Without `uv`: `pip install -r 4_battery_trading/requirements.txt && cd 4_battery_trading && streamlit run app.py`.)*
 
 On Windows you can also double-click `run_app.bat`.
 
 **Run the physics & leakage tests:**
 
 ```bash
-pytest tests/
+uv run python -m pytest
 ```
 
 **Rebuild the data and the model:**
-1. Install `entsoe-py`, `lightgbm`, `matplotlib`, `openpyxl`, and `python-dotenv`.
+1. Sync with the optional data/modelling dependencies: `uv sync --extra pipeline`.
 2. Copy `.env.example` to `.env` and add your free ENTSO-E Transparency API key (`ENTSOE_API_KEY`).
 3. Supply your local daily fuel/carbon file at `1_data_retrieval/historical_prices/bloomberg_data.xlsx` (excluded from Git for data-licensing compliance).
 4. Run the notebooks in folder order (`1_` → `3_`).

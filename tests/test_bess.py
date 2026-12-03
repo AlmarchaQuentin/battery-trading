@@ -66,9 +66,10 @@ def test_no_hardcoded_api_keys_or_personal_paths_in_tracked_files():
     import re
     key_pattern = re.compile(r'ENTSOE_API_KEY\s*=\s*["\'][0-9a-fA-F-]{20,}["\']')
     user_path_pattern = re.compile(r'[A-Za-z]:\\Users\\')
+    skip_dirs = {".venv", "venv", ".git", ".ipynb_checkpoints", "__pycache__"}
     for ext in ("*.ipynb", "*.py"):
         for path in REPO_ROOT.rglob(ext):
-            if ".ipynb_checkpoints" in path.parts or path.name == "test_bess.py":
+            if any(part in skip_dirs for part in path.parts) or path.name == "test_bess.py":
                 continue
             text = path.read_text(encoding="utf-8")
             assert not key_pattern.search(text), f"Hardcoded API key found in {path}"
