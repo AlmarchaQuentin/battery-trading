@@ -1,7 +1,7 @@
 """BESS spread-capture dashboard.
 
 Run from this folder (so the theme in .streamlit/ is picked up):
-    cd 4_batterie_trading
+    cd 4_battery_trading
     streamlit run app.py
 """
 import sys
@@ -154,8 +154,9 @@ with st.sidebar:
     st.markdown("### Strategy")
     strategy_label = st.radio(
         "Dispatch rule",
-        ["Optimised schedule (LP)", "Simple block rule"],
-        help="Optimised: linear programme choosing any quarter-hours under the power, SoC and cycle limits. "
+        ["Optimised schedule (MILP)", "Simple block rule"],
+        help="Optimised: mixed-integer linear programme (HiGHS) choosing any quarter-hours under the power, "
+             "SoC, cycle, and no-simultaneous-charge/discharge limits. "
              "Simple block rule: one cycle, charge in the cheapest contiguous window and discharge in the "
              "most expensive later window.",
     )
@@ -359,14 +360,14 @@ with tab_day:
     # shade the locked schedule's charge / discharge quarter-hours
     def shade(power_col, sign, label):
         on = (s[power_col] * sign > 0).to_numpy()
-        times = s["time"].to_numpy()
+        times = s["ts"].to_numpy()
         k = 0
         while k < len(on):
             if on[k]:
                 j = k
                 while j + 1 < len(on) and on[j + 1]:
                     j += 1
-                x1 = times[j] + np.timedelta64(15, "m")
+                x1 = times[j] + pd.Timedelta(minutes=15)
                 fig.add_vrect(x0=times[k], x1=x1, fillcolor=MUTED, opacity=0.16 if sign < 0 else 0.32,
                               line_width=0, layer="below", row=1, col=1)
                 fig.add_annotation(x=times[k] + (x1 - times[k]) / 2, y=1, yref="y domain", text=label,
@@ -375,14 +376,14 @@ with tab_day:
             else:
                 k += 1
 
-    fig.add_scatter(x=s["time"], y=s["da_price"], name="Actual price", line=dict(color=PF, width=2, shape="hv"),
+    fig.add_scatter(x=s["ts"], y=s["da_price"], name="Actual price", line=dict(color=PF, width=2, shape="hv"),
                     hovertemplate="%{y:.2f} €/MWh<extra>Actual</extra>", row=1, col=1)
-    fig.add_scatter(x=s["time"], y=s["forecast"], name="Forecast price", line=dict(color=FC, width=2, dash="dot"),
+    fig.add_scatter(x=s["ts"], y=s["forecast"], name="Forecast price", line=dict(color=FC, width=2, dash="dot"),
                     hovertemplate="%{y:.2f} €/MWh<extra>Forecast</extra>", row=1, col=1)
-    fig.add_scatter(x=s["time"], y=s["fc_soc"] / energy * 100, name=FC_NAME + " SoC",
+    fig.add_scatter(x=s["ts"], y=s["fc_soc"] / energy * 100, name=FC_NAME + " SoC",
                     line=dict(color=FC, width=2, shape="hv"),
                     hovertemplate="%{y:.0f}%<extra>" + FC_NAME + "</extra>", row=2, col=1)
-    fig.add_scatter(x=s["time"], y=s["pf_soc"] / energy * 100, name=PF_NAME + " SoC",
+    fig.add_scatter(x=s["ts"], y=s["pf_soc"] / energy * 100, name=PF_NAME + " SoC",
                     line=dict(color=PF, width=2, dash="dash", shape="hv"), showlegend=True,
                     hovertemplate="%{y:.0f}%<extra>" + PF_NAME + "</extra>", row=2, col=1)
     shade("fc_power", -1, "Charge")
@@ -523,14 +524,19 @@ with tab_data:
   when locked at 11:00 CET on D-1 before the 12:00 CET auction, then settled at the *actual* clearing prices.
 - **Perfect foresight** – the same optimisation run on the actual prices: the upper bound on what the
   asset could have earned.
-- **Optimised (LP)** – a linear programme chooses charge/discharge power per quarter-hour, subject to
-  {power:g} MW power, a {soc_min:.0%}–{soc_max:.0%} state-of-charge window ({usable:g} MWh usable of {energy:g} MWh),
-  at most {cycles:g} full cycles of usable energy per day, and starting/ending each day at {soc_min:.0%}.
+- **Optimised (MILP)** – a sparse mixed-integer linear programme (SciPy HiGHS) chooses grid-side AC
+  charge/discharge power per quarter-hour, subject to {power:g} MW AC rating, a {soc_min:.0%}–{soc_max:.0%}
+  state-of-charge window ({usable:g} MWh usable of {energy:g} MWh), at most {cycles:g} full cycles of usable
+  energy per day, binary mutual exclusivity (no simultaneous charge and discharge during negative prices),
+  and starting/ending each day at {soc_min:.0%}.
 - **Simple block rule** – one cycle: charge in the cheapest contiguous window that fills the usable
   energy, discharge in the most expensive later window.
-- **Efficiency** – {rte:.0%} round-trip, applied on the discharge leg: discharging {usable:g} MWh from
-  storage delivers {usable * rte:.1f} MWh to the grid.
+- **Efficiency** – {rte:.0%} round-trip, split symmetrically (√RTE = {np.sqrt(rte):.1%})
+  across charge and discharge legs on grid-side AC flows.
 - **Spread captured** = locked-schedule PnL ÷ perfect-foresight PnL over the period.
+- **Data alignment** – daily EOD fuel and carbon closes are lagged by 2 calendar days (D−2) so all
+  features are known before the 11:00 CET D−1 lock. Note that ENTSO-E A01 day-ahead RES/load series
+  reflect the final TSO day-ahead revision.
 - **Not modelled** – bid/fill risk, grid fees, ancillary services, intraday re-optimisation,
   state-of-charge carried across days, and capacity fade.
 """)
