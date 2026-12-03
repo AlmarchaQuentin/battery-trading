@@ -1,0 +1,33 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Proprietary market data (Bloomberg Terminal exports & derived tables — never commit)
+1_data_retrieval/historical_prices/bloomberg_data.xlsx
+1_data_retrieval/historical_prices/price_table.xlsx
+2_final_database/training_table.csv
+
+# Private notes & copyrighted reference papers (keep locally, link DOIs in README)
+documentation/CONTEXT.md
+documentation/*.pdf
+documentation/*.htm
+documentation/*.html
+
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+dist/
+build/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
