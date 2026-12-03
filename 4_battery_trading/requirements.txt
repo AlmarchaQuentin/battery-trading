@@ -1,5 +1,5 @@
-streamlit>=1.45
-plotly>=6.0
-pandas>=2.2
-numpy>=2.0
-scipy>=1.13
+streamlit>=1.45,<2
+plotly>=6.0,<7
+pandas>=2.2,<3
+numpy>=2.0,<2.5
+scipy>=1.13,<1.18
