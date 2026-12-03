@@ -15,11 +15,13 @@ dependencies = [
 [project.optional-dependencies]
 pipeline = [
     "entsoe-py>=0.6,<1",
+    "holidays>=0.58",
     "ipykernel>=6.29",
     "lightgbm>=4.5,<5",
     "matplotlib>=3.9,<4",
     "openpyxl>=3.1,<4",
     "python-dotenv>=1.0,<2",
+    "scikit-learn>=1.5,<1.7",
 ]
 
 [dependency-groups]
